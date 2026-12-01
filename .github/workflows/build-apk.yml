@@ -1,0 +1,633 @@
+name: Cloud APK Factory — Android Native Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      trigger_source:
+        description: 'Build trigger source'
+        required: false
+        default: 'cloud-apk-factory'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-android-apk:
+    name: Build Native Android APK (Capacitor 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Read app-config.json metadata
+        id: config
+        run: |
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("app-config.json", "utf8"));
+            const appName = (cfg.appName || "CloudAPKApp").trim();
+            const packageId = (cfg.packageId || "com.cloudapk.app").trim();
+            const stickers = Boolean(cfg.enableWhatsAppStickers);
+            const safeSlug = appName
+              .normalize("NFKD")
+              .replace(/[^a-zA-Z0-9_-]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .toLowerCase() || packageId.split(".").pop() || "app";
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, "app_name=" + appName + "\n");
+            fs.appendFileSync(out, "package_id=" + packageId + "\n");
+            fs.appendFileSync(out, "enable_stickers=" + stickers + "\n");
+            fs.appendFileSync(out, "app_slug=" + safeSlug + "\n");
+          '
+
+      - name: Extract project.zip and normalize workspace
+        run: |
+          rm -rf workspace
+          mkdir -p workspace
+          unzip -q project.zip -d workspace
+          # Flatten single nested root directory if ZIP contains a wrapper folder
+          if [ ! -f workspace/package.json ]; then
+            SUBDIR=$(find workspace -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
+            if [ -n "$SUBDIR" ]; then
+              shopt -s dotglob
+              mv "$SUBDIR"/* workspace/ 2>/dev/null || true
+            fi
+          fi
+          ls -la workspace
+
+      - name: Enforce relative ./ paths and build web bundle
+        working-directory: workspace
+        run: |
+          npm install --legacy-peer-deps
+          # Ensure Vite produces relative ./ asset paths for Android WebView
+          node -e '
+            const fs = require("fs");
+            for (const cfgFile of ["vite.config.ts", "vite.config.js", "vite.config.mjs"]) {
+              if (fs.existsSync(cfgFile)) {
+                let src = fs.readFileSync(cfgFile, "utf8");
+                if (!/base\s*:/.test(src)) {
+                  src = src.replace(/return\s*\{/, "return {\n    base: "./",");
+                  src = src.replace(/defineConfig\(\{/, "defineConfig({\n  base: "./",");
+                  fs.writeFileSync(cfgFile, src);
+                }
+              }
+            }
+          '
+          npm run build
+          # Normalize build output into dist/ and verify dist/index.html + relative paths
+          if [ ! -d dist ] && [ -d build ]; then
+            mv build dist
+          fi
+          if [ ! -f dist/index.html ]; then
+            echo "ERROR: dist/index.html not found after npm run build"
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            let html = fs.readFileSync("dist/index.html", "utf8");
+            html = html.replace(/(src|href)="\/(?!\/)/g, "$1=\"./");
+            fs.writeFileSync("dist/index.html", html);
+          '
+
+      - name: Install Capacitor 6 and native Android plugins
+        working-directory: workspace
+        run: |
+          npm install --legacy-peer-deps \
+            @capacitor/core@^6 \
+            @capacitor/cli@^6 \
+            @capacitor/android@^6 \
+            @capacitor/filesystem@^6 \
+            @capacitor/share@^6 \
+            @capacitor/browser@^6 \
+            @capacitor/clipboard@^6 \
+            @capacitor/app@^6
+
+      - name: Initialize Capacitor Android project
+        working-directory: workspace
+        env:
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          PACKAGE_ID: ${{ steps.config.outputs.package_id }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const capConfig = {
+              appId: process.env.PACKAGE_ID,
+              appName: process.env.APP_NAME,
+              webDir: "dist",
+              android: {
+                allowMixedContent: true
+              }
+            };
+            fs.writeFileSync("capacitor.config.json", JSON.stringify(capConfig, null, 2));
+          '
+          rm -rf android
+          npx cap add android
+
+      - name: Apply App Name, Package ID, Icon (mipmap) and AndroidManifest permissions
+        env:
+          APP_NAME: ${{ steps.config.outputs.app_name }}
+          PACKAGE_ID: ${{ steps.config.outputs.package_id }}
+          ENABLE_STICKERS: ${{ steps.config.outputs.enable_stickers }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, shutil, xml.sax.saxutils as saxutils
+          from pathlib import Path
+
+          app_name = os.environ["APP_NAME"]
+          package_id = os.environ["PACKAGE_ID"]
+          enable_stickers = os.environ["ENABLE_STICKERS"].lower() == "true"
+
+          res_dir = Path("workspace/android/app/src/main/res")
+          strings_path = res_dir / "values/strings.xml"
+          escaped_name = saxutils.escape(app_name)
+          strings_xml = f"""<?xml version='1.0' encoding='utf-8'?>
+          <resources>
+              <string name="app_name">{escaped_name}</string>
+              <string name="title_activity_main">{escaped_name}</string>
+              <string name="package_name">{package_id}</string>
+              <string name="custom_url_scheme">{package_id}</string>
+          </resources>
+          """
+          strings_path.write_text(strings_xml.strip() + "\n", encoding="utf-8")
+
+          # Generate mipmap launcher icons from icon.png if available
+          icon_path = Path("icon.png")
+          if icon_path.exists():
+              try:
+                  from PIL import Image
+              except ImportError:
+                  os.system("pip3 install -q pillow")
+                  from PIL import Image
+
+              img = Image.open(icon_path).convert("RGBA")
+              densities = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              for folder, size in densities.items():
+                  target_dir = res_dir / folder
+                  target_dir.mkdir(parents=True, exist_ok=True)
+                  resized = img.resize((size, size), Image.Resampling.LANCZOS)
+                  resized.save(target_dir / "ic_launcher.png", "PNG")
+                  resized.save(target_dir / "ic_launcher_round.png", "PNG")
+                  resized.save(target_dir / "ic_launcher_foreground.png", "PNG")
+
+              # Remove adaptive icon XMLs so custom PNG icons render crisply on all launchers
+              anydpi = res_dir / "mipmap-anydpi-v26"
+              if anydpi.exists():
+                  shutil.rmtree(anydpi)
+
+          # Inject AndroidManifest.xml permissions, <queries>, and optional StickerContentProvider
+          manifest_path = Path("workspace/android/app/src/main/AndroidManifest.xml")
+          manifest = manifest_path.read_text(encoding="utf-8")
+
+          permissions = [
+              "android.permission.INTERNET",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_MEDIA_VIDEO",
+          ]
+          perm_block = ""
+          for perm in permissions:
+              if perm not in manifest:
+                  perm_block += f'    <uses-permission android:name="{perm}" />\n'
+
+          queries_block = """    <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.whatsapp.w4b" />
+                  <package android:name="org.telegram.messenger" />
+                  <intent>
+                      <action android:name="com.whatsapp.intent.action.ENABLE_STICKER_PACK" />
+                  </intent>
+              </queries>
+          """
+
+          if "<queries>" not in manifest:
+              manifest = manifest.replace("</manifest>", f"{perm_block}{queries_block}</manifest>")
+          elif perm_block:
+              manifest = manifest.replace("</manifest>", f"{perm_block}</manifest>")
+
+          if enable_stickers and "StickerContentProvider" not in manifest:
+              provider_block = """
+                  <provider
+                      android:name=".StickerContentProvider"
+                      android:authorities="${applicationId}.stickercontentprovider"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:readPermission="com.whatsapp.sticker.READ" />
+              """
+              manifest = manifest.replace("</application>", f"{provider_block}    </application>")
+
+          manifest_path.write_text(manifest, encoding="utf-8")
+          PYEOF
+
+      - name: Inject Native WhatsApp Sticker Java Classes (when enabled)
+        if: steps.config.outputs.enable_stickers == 'true'
+        env:
+          PACKAGE_ID: ${{ steps.config.outputs.package_id }}
+        run: |
+          python3 - << 'PYEOF'
+          import os
+          from pathlib import Path
+
+          package_id = os.environ["PACKAGE_ID"]
+          pkg_dir = Path("workspace/android/app/src/main/java") / Path(*package_id.split("."))
+          pkg_dir.mkdir(parents=True, exist_ok=True)
+
+          provider_java = f"""package {package_id};
+
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.UriMatcher;
+          import android.content.res.AssetFileDescriptor;
+          import android.database.Cursor;
+          import android.database.MatrixCursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import android.text.TextUtils;
+          import androidx.annotation.NonNull;
+          import androidx.annotation.Nullable;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileNotFoundException;
+          import java.nio.charset.StandardCharsets;
+
+          public class StickerContentProvider extends ContentProvider {{
+              public static final String STICKER_PACK_IDENTIFIER_IN_QUERY = "sticker_pack_identifier";
+              public static final String STICKER_PACK_NAME_IN_QUERY = "sticker_pack_name";
+              public static final String STICKER_PACK_PUBLISHER_IN_QUERY = "sticker_pack_publisher";
+              public static final String STICKER_PACK_ICON_IN_QUERY = "sticker_pack_icon";
+              public static final String ANDROID_APP_DOWNLOAD_LINK_IN_QUERY = "android_play_store_link";
+              public static final String IOS_APP_DOWNLOAD_LINK_IN_QUERY = "ios_app_download_link";
+              public static final String PUBLISHER_EMAIL = "sticker_pack_publisher_email";
+              public static final String PUBLISHER_WEBSITE = "sticker_pack_publisher_website";
+              public static final String PRIVACY_POLICY_WEBSITE = "sticker_pack_privacy_policy_website";
+              public static final String LICENSE_AGREENMENT_WEBSITE = "sticker_pack_license_agreement_website";
+              public static final String IMAGE_DATA_VERSION = "image_data_version";
+              public static final String AVOID_CACHE = "whatsapp_will_not_cache_stickers";
+              public static final String ANIMATED_STICKER_PACK = "animated_sticker_pack";
+              public static final String STICKER_FILE_NAME_IN_QUERY = "sticker_file_name";
+              public static final String STICKER_FILE_EMOJI_IN_QUERY = "sticker_emoji";
+
+              private static final int METADATA_CODE = 1;
+              private static final int METADATA_CODE_FOR_SINGLE_PACK = 2;
+              private static final int STICKERS_CODE = 3;
+              private static final int STICKERS_ASSET_CODE = 4;
+              private static final int STICKER_PACK_TRAY_ICON_CODE = 5;
+
+              private static final UriMatcher MATCHER = new UriMatcher(UriMatcher.NO_MATCH);
+              private String authority;
+
+              @Override
+              public boolean onCreate() {{
+                  Context context = getContext();
+                  if (context == null) return false;
+                  authority = context.getPackageName() + ".stickercontentprovider";
+                  MATCHER.addURI(authority, "metadata", METADATA_CODE);
+                  MATCHER.addURI(authority, "metadata/*", METADATA_CODE_FOR_SINGLE_PACK);
+                  MATCHER.addURI(authority, "stickers/*", STICKERS_CODE);
+                  MATCHER.addURI(authority, "stickers_asset/*/*", STICKERS_ASSET_CODE);
+                  return true;
+              }}
+
+              private JSONArray loadPacks() {{
+                  try {{
+                      Context ctx = getContext();
+                      if (ctx == null) return new JSONArray();
+                      File metaFile = new File(ctx.getFilesDir(), "whatsapp_stickers/contents.json");
+                      if (!metaFile.exists()) return new JSONArray();
+                      byte[] bytes = new byte[(int) metaFile.length()];
+                      try (FileInputStream fis = new FileInputStream(metaFile)) {{
+                          int read = fis.read(bytes);
+                          if (read <= 0) return new JSONArray();
+                      }}
+                      JSONObject root = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                      return root.optJSONArray("sticker_packs") != null ? root.getJSONArray("sticker_packs") : new JSONArray();
+                  }} catch (Exception e) {{
+                      return new JSONArray();
+                  }}
+              }}
+
+              @Nullable
+              @Override
+              public Cursor query(@NonNull Uri uri, @Nullable String[] projection, @Nullable String selection,
+                                  @Nullable String[] selectionArgs, @Nullable String sortOrder) {{
+                  int code = MATCHER.match(uri);
+                  if (code == METADATA_CODE || code == METADATA_CODE_FOR_SINGLE_PACK) {{
+                      String targetId = code == METADATA_CODE_FOR_SINGLE_PACK ? uri.getLastPathSegment() : null;
+                      MatrixCursor cursor = new MatrixCursor(new String[]{{
+                          STICKER_PACK_IDENTIFIER_IN_QUERY, STICKER_PACK_NAME_IN_QUERY,
+                          STICKER_PACK_PUBLISHER_IN_QUERY, STICKER_PACK_ICON_IN_QUERY,
+                          ANDROID_APP_DOWNLOAD_LINK_IN_QUERY, IOS_APP_DOWNLOAD_LINK_IN_QUERY,
+                          PUBLISHER_EMAIL, PUBLISHER_WEBSITE, PRIVACY_POLICY_WEBSITE,
+                          LICENSE_AGREENMENT_WEBSITE, IMAGE_DATA_VERSION, AVOID_CACHE, ANIMATED_STICKER_PACK
+                      }});
+                      JSONArray packs = loadPacks();
+                      for (int i = 0; i < packs.length(); i++) {{
+                          JSONObject p = packs.optJSONObject(i);
+                          if (p == null) continue;
+                          String id = p.optString("identifier", "");
+                          if (targetId != null && !targetId.equals(id)) continue;
+                          cursor.addRow(new Object[]{{
+                              id,
+                              p.optString("name", "Sticker Pack"),
+                              p.optString("publisher", "Cloud APK Factory"),
+                              p.optString("tray_image_file", "tray.png"),
+                              p.optString("android_play_store_link", ""),
+                              p.optString("ios_app_store_link", ""),
+                              p.optString("publisher_email", ""),
+                              p.optString("publisher_website", ""),
+                              p.optString("privacy_policy_website", ""),
+                              p.optString("license_agreement_website", ""),
+                              p.optString("image_data_version", "1"),
+                              p.optBoolean("avoid_cache", false) ? 1 : 0,
+                              p.optBoolean("animated_sticker_pack", false) ? 1 : 0
+                          }});
+                      }}
+                      return cursor;
+                  }} else if (code == STICKERS_CODE) {{
+                      String identifier = uri.getLastPathSegment();
+                      MatrixCursor cursor = new MatrixCursor(new String[]{{
+                          STICKER_FILE_NAME_IN_QUERY, STICKER_FILE_EMOJI_IN_QUERY
+                      }});
+                      JSONArray packs = loadPacks();
+                      for (int i = 0; i < packs.length(); i++) {{
+                          JSONObject p = packs.optJSONObject(i);
+                          if (p == null || !TextUtils.equals(identifier, p.optString("identifier"))) continue;
+                          JSONArray stickers = p.optJSONArray("stickers");
+                          if (stickers == null) continue;
+                          for (int j = 0; j < stickers.length(); j++) {{
+                              JSONObject s = stickers.optJSONObject(j);
+                              if (s == null) continue;
+                              JSONArray emojis = s.optJSONArray("emojis");
+                              String emojiStr = "";
+                              if (emojis != null && emojis.length() > 0) {{
+                                  StringBuilder sb = new StringBuilder();
+                                  for (int k = 0; k < emojis.length(); k++) {{
+                                      if (k > 0) sb.append(",");
+                                      sb.append(emojis.optString(k, ""));
+                                  }}
+                                  emojiStr = sb.toString();
+                              }}
+                              cursor.addRow(new Object[]{{ s.optString("image_file", ""), emojiStr }});
+                          }}
+                      }}
+                      return cursor;
+                  }}
+                  return null;
+              }}
+
+              @Nullable
+              @Override
+              public AssetFileDescriptor openAssetFile(@NonNull Uri uri, @NonNull String mode) throws FileNotFoundException {{
+                  Context ctx = getContext();
+                  if (ctx == null) throw new FileNotFoundException("Context unavailable");
+                  java.util.List<String> segments = uri.getPathSegments();
+                  if (segments == null || segments.size() < 3) {{
+                      throw new FileNotFoundException("Invalid sticker URI: " + uri);
+                  }}
+                  String identifier = segments.get(segments.size() - 2);
+                  String fileName = segments.get(segments.size() - 1);
+                  File stickerFile = new File(new File(ctx.getFilesDir(), "whatsapp_stickers/" + identifier), fileName);
+                  if (!stickerFile.exists()) {{
+                      throw new FileNotFoundException("Sticker asset not found: " + stickerFile.getAbsolutePath());
+                  }}
+                  ParcelFileDescriptor pfd = ParcelFileDescriptor.open(stickerFile, ParcelFileDescriptor.MODE_READ_ONLY);
+                  return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH);
+              }}
+
+              @Nullable
+              @Override
+              public String getType(@NonNull Uri uri) {{
+                  int code = MATCHER.match(uri);
+                  switch (code) {{
+                      case METADATA_CODE:
+                          return "vnd.android.cursor.dir/vnd." + authority + ".metadata";
+                      case METADATA_CODE_FOR_SINGLE_PACK:
+                          return "vnd.android.cursor.item/vnd." + authority + ".metadata";
+                      case STICKERS_CODE:
+                          return "vnd.android.cursor.dir/vnd." + authority + ".stickers";
+                      case STICKERS_ASSET_CODE:
+                      case STICKER_PACK_TRAY_ICON_CODE:
+                          return "image/webp";
+                      default:
+                          return null;
+                  }}
+              }}
+
+              @Nullable @Override public Uri insert(@NonNull Uri uri, @Nullable ContentValues values) {{ throw new UnsupportedOperationException(); }}
+              @Override public int delete(@NonNull Uri uri, @Nullable String selection, @Nullable String[] selectionArgs) {{ throw new UnsupportedOperationException(); }}
+              @Override public int update(@NonNull Uri uri, @Nullable ContentValues values, @Nullable String selection, @Nullable String[] selectionArgs) {{ throw new UnsupportedOperationException(); }}
+          }}
+          """
+
+          plugin_java = f"""package {package_id};
+
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.util.Base64;
+          import com.getcapacitor.JSArray;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          @CapacitorPlugin(name = "StickerPack")
+          public class StickerPackPlugin extends Plugin {{
+              private static final String ACTION_ENABLE_STICKER_PACK = "com.whatsapp.intent.action.ENABLE_STICKER_PACK";
+              private static final String EXTRA_STICKER_PACK_ID = "sticker_pack_id";
+              private static final String EXTRA_STICKER_PACK_AUTHORITY = "sticker_pack_authority";
+              private static final String EXTRA_STICKER_PACK_NAME = "sticker_pack_name";
+
+              @PluginMethod
+              public void saveStickerPack(PluginCall call) {{
+                  try {{
+                      String identifier = call.getString("identifier", "pack_1");
+                      String name = call.getString("name", "My Stickers");
+                      String publisher = call.getString("publisher", "Cloud APK Factory");
+                      String trayBase64 = call.getString("trayImageBase64", "");
+                      JSArray stickers = call.getArray("stickers");
+
+                      File rootDir = new File(getContext().getFilesDir(), "whatsapp_stickers");
+                      File packDir = new File(rootDir, identifier);
+                      if (!packDir.exists()) packDir.mkdirs();
+
+                      if (trayBase64 != null && !trayBase64.isEmpty()) {{
+                          writeBase64(new File(packDir, "tray.png"), trayBase64);
+                      }}
+
+                      JSONArray stickerMeta = new JSONArray();
+                      if (stickers != null) {{
+                          for (int i = 0; i < stickers.length(); i++) {{
+                              JSONObject item = stickers.getJSONObject(i);
+                              String fileName = item.optString("fileName", "sticker_" + i + ".webp");
+                              String data = item.optString("base64", "");
+                              if (!data.isEmpty()) {{
+                                  writeBase64(new File(packDir, fileName), data);
+                              }}
+                              JSONObject entry = new JSONObject();
+                              entry.put("image_file", fileName);
+                              entry.put("emojis", item.optJSONArray("emojis") != null ? item.optJSONArray("emojis") : new JSONArray().put("✨"));
+                              stickerMeta.put(entry);
+                          }}
+                      }}
+
+                      JSONObject packJson = new JSONObject();
+                      packJson.put("identifier", identifier);
+                      packJson.put("name", name);
+                      packJson.put("publisher", publisher);
+                      packJson.put("tray_image_file", "tray.png");
+                      packJson.put("image_data_version", String.valueOf(System.currentTimeMillis()));
+                      packJson.put("avoid_cache", false);
+                      packJson.put("animated_sticker_pack", false);
+                      packJson.put("stickers", stickerMeta);
+
+                      JSONObject contents = new JSONObject();
+                      contents.put("sticker_packs", new JSONArray().put(packJson));
+                      try (FileOutputStream fos = new FileOutputStream(new File(rootDir, "contents.json"))) {{
+                          fos.write(contents.toString().getBytes(StandardCharsets.UTF_8));
+                      }}
+
+                      JSObject ret = new JSObject();
+                      ret.put("saved", true);
+                      ret.put("identifier", identifier);
+                      call.resolve(ret);
+                  }} catch (Exception e) {{
+                      call.reject("Failed to save sticker pack: " + e.getMessage(), e);
+                  }}
+              }}
+
+              @PluginMethod
+              public void addStickerPackToWhatsApp(PluginCall call) {{
+                  String identifier = call.getString("identifier");
+                  String name = call.getString("name");
+                  String targetPackage = call.getString("whatsappPackage", "com.whatsapp");
+                  if (identifier == null || name == null) {{
+                      call.reject("identifier and name are required");
+                      return;
+                  }}
+                  String authority = getContext().getPackageName() + ".stickercontentprovider";
+                  Intent intent = new Intent();
+                  intent.setAction(ACTION_ENABLE_STICKER_PACK);
+                  intent.putExtra(EXTRA_STICKER_PACK_ID, identifier);
+                  intent.putExtra(EXTRA_STICKER_PACK_AUTHORITY, authority);
+                  intent.putExtra(EXTRA_STICKER_PACK_NAME, name);
+                  if (targetPackage != null && !targetPackage.isEmpty()) {{
+                      intent.setPackage(targetPackage);
+                  }}
+                  try {{
+                      getActivity().startActivityForResult(intent, 200);
+                      JSObject ret = new JSObject();
+                      ret.put("launched", true);
+                      call.resolve(ret);
+                  }} catch (ActivityNotFoundException e) {{
+                      call.reject("WhatsApp is not installed on this device.", e);
+                  }}
+              }}
+
+              private void writeBase64(File target, String raw) throws Exception {{
+                  String cleaned = raw.contains(",") ? raw.substring(raw.indexOf(",") + 1) : raw;
+                  byte[] decoded = Base64.decode(cleaned, Base64.DEFAULT);
+                  try (FileOutputStream fos = new FileOutputStream(target)) {{
+                      fos.write(decoded);
+                  }}
+              }}
+          }}
+          """
+
+          main_activity_java = f"""package {package_id};
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {{
+              @Override
+              public void onCreate(Bundle savedInstanceState) {{
+                  registerPlugin(StickerPackPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }}
+          }}
+          """
+
+          (pkg_dir / "StickerContentProvider.java").write_text(provider_java.strip() + "\n", encoding="utf-8")
+          (pkg_dir / "StickerPackPlugin.java").write_text(plugin_java.strip() + "\n", encoding="utf-8")
+          (pkg_dir / "MainActivity.java").write_text(main_activity_java.strip() + "\n", encoding="utf-8")
+          PYEOF
+
+      - name: Sync Capacitor Android project
+        working-directory: workspace
+        run: npx cap sync android
+
+      - name: Build Debug APK via Gradle
+        working-directory: workspace/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare named APK artifact
+        id: apk
+        env:
+          APP_SLUG: ${{ steps.config.outputs.app_slug }}
+        run: |
+          mkdir -p release-output
+          APK_SOURCE="workspace/android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "ERROR: APK file not generated at $APK_SOURCE"
+            exit 1
+          fi
+          APK_FILENAME="${APP_SLUG}-v1.0.0-run${{ github.run_number }}.apk"
+          cp "$APK_SOURCE" "release-output/$APK_FILENAME"
+          echo "apk_path=release-output/$APK_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
+          ls -lh "release-output/$APK_FILENAME"
+
+      - name: Upload APK as GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.config.outputs.app_slug }}-apk
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish Direct Download GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-build-${{ github.run_number }}
+          name: "${{ steps.config.outputs.app_name }} (Build #${{ github.run_number }})"
+          body: |
+            تم بناء تطبيق **${{ steps.config.outputs.app_name }}** تلقائياً عبر مصنع تطبيقات أندرويد السحابي (Cloud APK Factory).
+            - Package ID: `${{ steps.config.outputs.package_id }}`
+            - WhatsApp Native Stickers: `${{ steps.config.outputs.enable_stickers }}`
+          files: ${{ steps.apk.outputs.apk_path }}
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
