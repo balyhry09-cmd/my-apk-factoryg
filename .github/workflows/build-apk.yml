@@ -63,59 +63,68 @@ jobs:
             fs.appendFileSync(out, "app_slug=" + safeSlug + "\n");
           '
 
-      - name: Extract project.zip and normalize workspace
+      - name: Extract project.zip and build web bundle
         run: |
-          rm -rf workspace
-          mkdir -p workspace
-          unzip -q project.zip -d workspace
-          # Flatten single nested root directory if ZIP contains a wrapper folder
-          if [ ! -f workspace/package.json ]; then
-            SUBDIR=$(find workspace -maxdepth 2 -name "package.json" -printf "%h\n" | head -n 1)
-            if [ -n "$SUBDIR" ]; then
-              shopt -s dotglob
-              mv "$SUBDIR"/* workspace/ 2>/dev/null || true
+          set -e
+          ROOT_DIR=$(pwd)
+          rm -rf app_src workspace
+          mkdir -p app_src workspace/dist
+          unzip -q -o project.zip -d app_src
+
+          PKG_FILE=$(find app_src -maxdepth 3 -name "package.json" -not -path "*/node_modules/*" -not -path "*/__MACOSX/*" | head -n 1)
+          if [ -n "$PKG_FILE" ]; then
+            APP_DIR=$(dirname "$PKG_FILE")
+            echo "Found package.json in: $APP_DIR"
+            cd "$APP_DIR"
+            npm install --legacy-peer-deps --no-audit --no-fund
+            if [ -f vite.config.ts ] || [ -f vite.config.js ] || [ -f vite.config.mjs ]; then
+              npx vite build --base=./ || npm run build
+            else
+              npm run build
+            fi
+
+            if [ -d dist ]; then
+              cp -r dist/. "$ROOT_DIR/workspace/dist/"
+            elif [ -d build ]; then
+              cp -r build/. "$ROOT_DIR/workspace/dist/"
+            elif [ -d out ]; then
+              cp -r out/. "$ROOT_DIR/workspace/dist/"
+            else
+              echo "ERROR: Build completed but no dist/, build/, or out/ folder was found."
+              ls -la
+              exit 1
+            fi
+            cd "$ROOT_DIR"
+          else
+            echo "No package.json found — copying static HTML/JS files directly to workspace/dist"
+            INDEX_FILE=$(find app_src -maxdepth 3 -name "index.html" -not -path "*/__MACOSX/*" | head -n 1)
+            if [ -n "$INDEX_FILE" ]; then
+              STATIC_DIR=$(dirname "$INDEX_FILE")
+              cp -r "$STATIC_DIR"/. "$ROOT_DIR/workspace/dist/"
+            else
+              cp -r app_src/. "$ROOT_DIR/workspace/dist/"
             fi
           fi
-          ls -la workspace
 
-      - name: Enforce relative ./ paths and build web bundle
-        working-directory: workspace
-        run: |
-          npm install --legacy-peer-deps
-          # Ensure Vite produces relative ./ asset paths for Android WebView
-          node -e '
-            const fs = require("fs");
-            for (const cfgFile of ["vite.config.ts", "vite.config.js", "vite.config.mjs"]) {
-              if (fs.existsSync(cfgFile)) {
-                let src = fs.readFileSync(cfgFile, "utf8");
-                if (!/base\s*:/.test(src)) {
-                  src = src.replace(/return\s*\{/, "return {\n    base: "./",");
-                  src = src.replace(/defineConfig\(\{/, "defineConfig({\n  base: "./",");
-                  fs.writeFileSync(cfgFile, src);
-                }
-              }
-            }
-          '
-          npm run build
-          # Normalize build output into dist/ and verify dist/index.html + relative paths
-          if [ ! -d dist ] && [ -d build ]; then
-            mv build dist
-          fi
-          if [ ! -f dist/index.html ]; then
-            echo "ERROR: dist/index.html not found after npm run build"
+          if [ ! -f workspace/dist/index.html ]; then
+            echo "ERROR: workspace/dist/index.html not found after preparing web bundle"
+            ls -la workspace/dist
             exit 1
           fi
+
           node -e '
             const fs = require("fs");
-            let html = fs.readFileSync("dist/index.html", "utf8");
+            let html = fs.readFileSync("workspace/dist/index.html", "utf8");
             html = html.replace(/(src|href)="\/(?!\/)/g, "$1=\"./");
-            fs.writeFileSync("dist/index.html", html);
+            fs.writeFileSync("workspace/dist/index.html", html);
           '
+          ls -la workspace/dist
 
       - name: Install Capacitor 6 and native Android plugins
         working-directory: workspace
         run: |
-          npm install --legacy-peer-deps \
+          npm init -y
+          npm install --legacy-peer-deps --no-audit --no-fund \
             @capacitor/core@^6 \
             @capacitor/cli@^6 \
             @capacitor/android@^6 \
