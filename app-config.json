@@ -1,8 +1,8 @@
 {
   "appName": "صانع",
   "packageId": "com.balyhry09cmd.sana",
-  "enableWhatsAppStickers": false,
+  "enableWhatsAppStickers": true,
   "versionName": "1.0.0",
   "versionCode": 1,
-  "builtAt": "2026-12-01T19:15:33.695Z"
+  "builtAt": "2026-12-01T19:32:40.713Z"
 }
