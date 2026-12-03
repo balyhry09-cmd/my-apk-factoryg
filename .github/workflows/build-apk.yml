@@ -74,11 +74,15 @@ jobs:
             const packageId = sanitizePackageId(cfg.packageId);
             const stickers = Boolean(cfg.enableWhatsAppStickers);
 
+            const cleanAppName = appName.replace(/[\r\n]+/g, " ");
             const out = process.env.GITHUB_OUTPUT;
-            fs.appendFileSync(out, "app_name=" + appName.replace(/[\r\n]+/g, " ") + "\n");
+            fs.appendFileSync(out, "app_name=" + cleanAppName + "\n");
             fs.appendFileSync(out, "package_id=" + packageId + "\n");
             fs.appendFileSync(out, "enable_stickers=" + stickers + "\n");
-            console.log("Sanitized config:", { appName, packageId, stickers });
+            if (process.env.GITHUB_ENV) {
+              fs.appendFileSync(process.env.GITHUB_ENV, "APP_NAME=" + cleanAppName + "\n");
+            }
+            console.log("Sanitized config:", { appName: cleanAppName, packageId, stickers });
           '
 
       - name: Extract project.zip and build web bundle
@@ -706,10 +710,10 @@ jobs:
       - name: Publish Direct Download GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: "${{ steps.config.outputs.app_name }} (Build #${{ github.run_number }})"
+          tag_name: "run-${{ github.run_number }}"
+          name: "${{ env.APP_NAME }} (Build #${{ github.run_number }})"
           body: |
-            تم بناء تطبيق **${{ steps.config.outputs.app_name }}** تلقائياً عبر مصنع تطبيقات أندرويد السحابي (Cloud APK Factory).
+            تم بناء تطبيق **${{ env.APP_NAME }}** تلقائياً عبر مصنع تطبيقات أندرويد السحابي (Cloud APK Factory).
             - Package ID: `${{ steps.config.outputs.package_id }}`
             - WhatsApp Native Stickers: `${{ steps.config.outputs.enable_stickers }}`
           files: release-app.apk
