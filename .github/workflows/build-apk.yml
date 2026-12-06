@@ -147,14 +147,20 @@ jobs:
         run: |
           npm init -y
           npm install --legacy-peer-deps --no-audit --no-fund \
-            @capacitor/core@^6 \
-            @capacitor/cli@^6 \
-            @capacitor/android@^6 \
-            @capacitor/filesystem@^6 \
-            @capacitor/share@^6 \
-            @capacitor/browser@^6 \
-            @capacitor/clipboard@^6 \
-            @capacitor/app@^6
+            @capacitor/core@^6.0.0 \
+            @capacitor/cli@^6.0.0 \
+            @capacitor/android@^6.0.0 \
+            @capacitor/camera@^6.0.0 \
+            @capacitor/filesystem@^6.0.0 \
+            @capacitor/share@^6.0.0 \
+            @capacitor/local-notifications@^6.0.0 \
+            @capacitor/haptics@^6.0.0 \
+            @capacitor/device@^6.0.0 \
+            @capacitor/network@^6.0.0 \
+            @capacitor/preferences@^6.0.0 \
+            @capacitor/browser@^6.0.0 \
+            @capacitor/clipboard@^6.0.0 \
+            @capacitor/app@^6.0.0
 
       - name: Initialize Capacitor Android project with safe ASCII app name
         working-directory: workspace
@@ -215,10 +221,16 @@ jobs:
 
             const permissions = [
               "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
               "android.permission.CAMERA",
-              "android.permission.RECORD_AUDIO",
               "android.permission.READ_MEDIA_IMAGES",
-              "android.permission.READ_MEDIA_VIDEO"
+              "android.permission.READ_MEDIA_VIDEO",
+              "android.permission.READ_EXTERNAL_STORAGE",
+              "android.permission.WRITE_EXTERNAL_STORAGE",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.VIBRATE",
+              "android.permission.RECORD_AUDIO"
             ];
 
             const missingPerms = permissions
@@ -708,15 +720,10 @@ jobs:
           retention-days: 30
 
       - name: Publish Direct Download GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "run-${{ github.run_number }}"
-          name: "${{ env.APP_NAME }} (Build #${{ github.run_number }})"
-          body: |
-            تم بناء تطبيق **${{ env.APP_NAME }}** تلقائياً عبر مصنع تطبيقات أندرويد السحابي (Cloud APK Factory).
-            - Package ID: `${{ steps.config.outputs.package_id }}`
-            - WhatsApp Native Stickers: `${{ steps.config.outputs.enable_stickers }}`
-          files: release-app.apk
-          make_latest: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APP_TITLE=$(node -e "console.log(require('./app-config.json').appName || 'App')")
+          TAG="run-${{ github.run_number }}"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" release-app.apk --title "$APP_TITLE (Build #${{ github.run_number }})" --notes "Built from run ${{ github.run_number }}"
