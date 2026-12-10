@@ -177,7 +177,7 @@ jobs:
           APP_NAME: ${{ steps.config.outputs.app_name }}
           PACKAGE_ID: ${{ steps.config.outputs.package_id }}
         run: |
-          node -e '
+          node << 'EOF'
             const fs = require("fs");
             const path = require("path");
 
@@ -198,7 +198,7 @@ jobs:
                 .replace(/</g, "&lt;")
                 .replace(/>/g, "&gt;")
                 .replace(/"/g, "\\\"")
-                .replace(/\x27/g, "\\\x27");
+                .replace(/'/g, "\\'");
             }
 
             const escapedName = escapeAndroidXml(appName);
@@ -215,7 +215,6 @@ jobs:
             fs.writeFileSync(path.join(valuesDir, "strings.xml"), stringsXml, "utf8");
             console.log("Wrote strings.xml with Arabic/UTF-8 app_name:", appName);
 
-            // Inject permissions and <queries> into AndroidManifest.xml before <application>
             const manifestPath = path.join("workspace", "android", "app", "src", "main", "AndroidManifest.xml");
             let manifest = fs.readFileSync(manifestPath, "utf8");
 
@@ -266,7 +265,6 @@ jobs:
               }
             }
 
-            // Enable showWhenLocked and turnScreenOn on MainActivity so full-screen alerts wake the screen
             manifest = manifest.replace(
               /(<activity\b[^>]*android:name="[^"]*MainActivity"[^>]*)/,
               "$1 android:showWhenLocked=\"true\" android:turnScreenOn=\"true\""
@@ -275,7 +273,6 @@ jobs:
             fs.writeFileSync(manifestPath, manifest, "utf8");
             console.log("Updated AndroidManifest.xml permissions, wake flags, and <queries>");
 
-            // Copy icon.png directly into all mipmap-* directories and remove mipmap-anydpi-v26
             const iconPath = path.resolve("icon.png");
             if (fs.existsSync(iconPath)) {
               const mipmapFolders = new Set([
@@ -305,14 +302,14 @@ jobs:
               }
               console.log("Copied icon.png to all mipmap-* folders and removed mipmap-anydpi-v26");
             }
-          '
+          EOF
 
       - name: Inject Native WhatsApp Sticker Java Classes (when enabled)
         if: steps.config.outputs.enable_stickers == 'true'
         env:
           PACKAGE_ID: ${{ steps.config.outputs.package_id }}
         run: |
-          node -e '
+          node << 'EOF'
             const fs = require("fs");
             const path = require("path");
 
@@ -687,7 +684,6 @@ jobs:
             fs.writeFileSync(path.join(pkgDir, "StickerPackPlugin.java"), pluginJava, "utf8");
             fs.writeFileSync(mainActivityPath, mainActivityJava, "utf8");
 
-            // Register StickerContentProvider inside <application> in AndroidManifest.xml
             const manifestPath = path.join("workspace", "android", "app", "src", "main", "AndroidManifest.xml");
             let manifest = fs.readFileSync(manifestPath, "utf8");
             if (!manifest.includes("StickerContentProvider")) {
@@ -703,14 +699,218 @@ jobs:
               fs.writeFileSync(manifestPath, manifest, "utf8");
             }
             console.log("Injected StickerContentProvider.java, StickerPackPlugin.java, MainActivity.java, and <provider>");
-          '
+          EOF
 
       - name: Inject Native AndroidApps Bridge, Background Alarm & Permissions Settings into MainActivity
         env:
           PACKAGE_ID: ${{ steps.config.outputs.package_id }}
         run: |
-          node -e '
+          node << 'EOF'
             const fs = require("fs");
             const path = require("path");
 
-            const javaRoot = path.join("workspace", "android", "app", "
+            const javaRoot = path.join("workspace", "android", "app", "src", "main", "java");
+
+            function findMainActivity(dir) {
+              if (!fs.existsSync(dir)) return null;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const fullPath = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  const found = findMainActivity(fullPath);
+                  if (found) return found;
+                } else if (entry.name === "MainActivity.java") {
+                  return fullPath;
+                }
+              }
+              return null;
+            }
+
+            let mainActivityPath = findMainActivity(javaRoot);
+            if (mainActivityPath && fs.existsSync(mainActivityPath)) {
+              let src = fs.readFileSync(mainActivityPath, "utf8");
+              const pkgMatch = src.match(/^\s*package\s+([a-zA-Z0-9_.]+)\s*;/m);
+              const actualPackage = pkgMatch ? pkgMatch[1] : String(process.env.PACKAGE_ID || "com.abdullah.app").trim();
+              const pkgDir = path.dirname(mainActivityPath);
+
+              const receiverJava = [
+                "package " + actualPackage + ";",
+                "",
+                "import android.content.BroadcastReceiver;",
+                "import android.content.Context;",
+                "import android.content.Intent;",
+                "import android.net.Uri;",
+                "import android.os.PowerManager;",
+                "",
+                "public class TasweefAlarmReceiver extends BroadcastReceiver {",
+                "    @Override",
+                "    public void onReceive(Context context, Intent intent) {",
+                "        try {",
+                "            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);",
+                "            if (pm != null) {",
+                "                PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE, \"tasweef:AlarmWakeLock\");",
+                "                wl.acquire(10000);",
+                "            }",
+                "        } catch (Exception ignored) {}",
+                "        String remId = intent.getStringExtra(\"reminderId\");",
+                "        Intent launch = new Intent(context, MainActivity.class);",
+                "        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);",
+                "        if (remId != null) {",
+                "            launch.setData(Uri.parse(\"tasweef://alert?alertReminderId=\" + remId));",
+                "            launch.putExtra(\"alertReminderId\", remId);",
+                "        }",
+                "        context.startActivity(launch);",
+                "    }",
+                "}",
+                ""
+              ].join("\n");
+              fs.writeFileSync(path.join(pkgDir, "TasweefAlarmReceiver.java"), receiverJava, "utf8");
+
+              const manifestPath = path.join("workspace", "android", "app", "src", "main", "AndroidManifest.xml");
+              let manifest = fs.readFileSync(manifestPath, "utf8");
+              if (!manifest.includes("TasweefAlarmReceiver")) {
+                manifest = manifest.replace(
+                  "</application>",
+                  "        <receiver android:name=\".TasweefAlarmReceiver\" android:enabled=\"true\" android:exported=\"false\" />\n    </application>"
+                );
+                fs.writeFileSync(manifestPath, manifest, "utf8");
+              }
+
+              if (!src.includes("AndroidApps")) {
+                const bridgeMethod = [
+                  "    @Override",
+                  "    public void onStart() {",
+                  "        super.onStart();",
+                  "        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {",
+                  "            setShowWhenLocked(true);",
+                  "            setTurnScreenOn(true);",
+                  "        }",
+                  "        if (this.bridge != null && this.bridge.getWebView() != null) {",
+                  "            this.bridge.getWebView().addJavascriptInterface(new Object() {",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public String getInstalledApps() {",
+                  "                    try {",
+                  "                        android.content.pm.PackageManager pm = getPackageManager();",
+                  "                        java.util.List<android.content.pm.ApplicationInfo> apps = pm.getInstalledApplications(0);",
+                  "                        org.json.JSONArray arr = new org.json.JSONArray();",
+                  "                        for (android.content.pm.ApplicationInfo app : apps) {",
+                  "                            if (pm.getLaunchIntentForPackage(app.packageName) != null) {",
+                  "                                org.json.JSONObject obj = new org.json.JSONObject();",
+                  "                                obj.put(\"name\", pm.getApplicationLabel(app).toString());",
+                  "                                obj.put(\"packageName\", app.packageName);",
+                  "                                arr.put(obj);",
+                  "                            }",
+                  "                        }",
+                  "                        return arr.toString();",
+                  "                    } catch (Exception e) { return \"[]\"; }",
+                  "                }",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public void launchApp(String pkg) {",
+                  "                    try {",
+                  "                        android.content.Intent i = getPackageManager().getLaunchIntentForPackage(pkg);",
+                  "                        if (i != null) { i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); }",
+                  "                    } catch (Exception e) { e.printStackTrace(); }",
+                  "                }",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public void scheduleAlarm(String id, String pkg, String appName, String note, long triggerAtMillis, String alertType) {",
+                  "                    try {",
+                  "                        android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(android.content.Context.ALARM_SERVICE);",
+                  "                        android.content.Intent intent = new android.content.Intent(MainActivity.this, TasweefAlarmReceiver.class);",
+                  "                        intent.putExtra(\"reminderId\", id);",
+                  "                        int reqCode = Math.abs(id.hashCode());",
+                  "                        android.app.PendingIntent pi = android.app.PendingIntent.getBroadcast(MainActivity.this, reqCode, intent, android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);",
+                  "                        if (am != null) {",
+                  "                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {",
+                  "                                am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, triggerAtMillis, pi);",
+                  "                            } else {",
+                  "                                am.setExact(android.app.AlarmManager.RTC_WAKEUP, triggerAtMillis, pi);",
+                  "                            }",
+                  "                        }",
+                  "                    } catch (Exception e) { e.printStackTrace(); }",
+                  "                }",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public void openOverlaySettings() {",
+                  "                    try {",
+                  "                        android.content.Intent i = new android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse(\"package:\" + getPackageName()));",
+                  "                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);",
+                  "                        startActivity(i);",
+                  "                    } catch (Exception e) { openAppDetailsSettings(); }",
+                  "                }",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public void openAlarmSettings() {",
+                  "                    try {",
+                  "                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {",
+                  "                            android.content.Intent i = new android.content.Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, android.net.Uri.parse(\"package:\" + getPackageName()));",
+                  "                            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);",
+                  "                            startActivity(i);",
+                  "                        } else { openAppDetailsSettings(); }",
+                  "                    } catch (Exception e) { openAppDetailsSettings(); }",
+                  "                }",
+                  "                @android.webkit.JavascriptInterface",
+                  "                public void openBatterySettings() {",
+                  "                    try {",
+                  "                        android.content.Intent i = new android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse(\"package:\" + getPackageName()));",
+                  "                        i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);",
+                  "                        startActivity(i);",
+                  "                    } catch (Exception e) { openAppDetailsSettings(); }",
+                  "                }",
+                  "                private void openAppDetailsSettings() {",
+                  "                    android.content.Intent i = new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse(\"package:\" + getPackageName()));",
+                  "                    i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);",
+                  "                    startActivity(i);",
+                  "                }",
+                  "            }, \"AndroidApps\");",
+                  "        }",
+                  "    }",
+                  "    @Override",
+                  "    protected void onNewIntent(android.content.Intent intent) {",
+                  "        super.onNewIntent(intent);",
+                  "        setIntent(intent);",
+                  "        String remId = intent != null ? intent.getStringExtra(\"alertReminderId\") : null;",
+                  "        if (remId != null && this.bridge != null && this.bridge.getWebView() != null) {",
+                  "            final String js = \"window.dispatchEvent(new CustomEvent('tasweef-alarm', { detail: '\" + remId + \"' }));\";",
+                  "            this.bridge.getWebView().post(() -> this.bridge.getWebView().evaluateJavascript(js, null));",
+                  "        }",
+                  "    }"
+                ].join("\n");
+                src = src.replace(/public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{/, "public class MainActivity extends BridgeActivity {\n" + bridgeMethod);
+                fs.writeFileSync(mainActivityPath, src, "utf8");
+                console.log("Injected AndroidApps, TasweefAlarmReceiver, and settings helpers successfully");
+              }
+            }
+          EOF
+
+      - name: Sync Capacitor Android project
+        working-directory: workspace
+        run: npx cap sync android
+
+      - name: Build Debug APK via Gradle
+        working-directory: workspace/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Copy APK to release-app.apk
+        run: |
+          APK_SOURCE="workspace/android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "ERROR: APK file not generated at $APK_SOURCE"
+            exit 1
+          fi
+          cp "$APK_SOURCE" release-app.apk
+          ls -lh release-app.apk
+
+      - name: Upload APK as GitHub Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-app-apk-${{ github.run_number }}
+          path: release-app.apk
+          retention-days: 30
+
+      - name: Publish Direct Download GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APP_TITLE=$(node -e "console.log(require('./app-config.json').appName || 'App')")
+          TAG="run-${{ github.run_number }}"
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" release-app.apk --title "$APP_TITLE (Build #${{ github.run_number }})" --notes "Built from run ${{ github.run_number }}"
