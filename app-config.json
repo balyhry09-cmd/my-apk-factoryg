@@ -1,8 +1,8 @@
 {
-  "appName": "مكتبتي",
-  "packageId": "com.balyhry09cmd.mktbty",
+  "appName": "مشغل",
+  "packageId": "com.balyhry09cmd.mshghl",
   "enableWhatsAppStickers": false,
   "versionName": "1.0.0",
   "versionCode": 1,
-  "builtAt": "2026-12-21T12:44:01.683Z"
+  "builtAt": "2026-12-22T10:16:57.224Z"
 }
